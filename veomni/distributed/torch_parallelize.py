@@ -233,14 +233,19 @@ def parallelize_model_fsdp2(
     extra_parallel_fsdp_kwargs = {}
     for para in parallel_state.extra_parallel_names:
         if parallel_state.extra_parallel_enabled(para):
-            para_fsdp_mesh = parallel_state.extra_parallel_fsdp_device_mesh[para][f"{para}_fsdp"]
+            para_mesh = parallel_state.extra_parallel_fsdp_device_mesh[para]
+            para_mesh_dim_names = para_mesh.mesh_dim_names
+            # exclude para_size dimension:
+            # - (ep_fsdp, ep) -> (ep_fsdp,)
+            # - (ep_replicate, ep_fsdp, ep) -> (ep_replicate, ep_fsdp)
+            para_fsdp_mesh = para_mesh[para_mesh_dim_names[:-1]]
             para_fsdp_kwargs = dict(fsdp_kwargs)
             para_fsdp_kwargs["mesh"] = para_fsdp_mesh
             shard_dim_for_para = 1
             # Muon zero-comm needs whole experts per rank; otherwise keep the
             # default hidden-dim sharding.
             if muon_expert_zero_comm:
-                ep_fsdp_size = parallel_state.extra_parallel_fsdp_size(para)
+                ep_fsdp_size = para_mesh["ep_fsdp"].size()
                 divisible = _check_extra_parallel_dim0_divisibility(model, para, ep_fsdp_size)
                 if divisible:
                     shard_dim_for_para = 0
@@ -257,6 +262,11 @@ def parallelize_model_fsdp2(
                     )
             para_fsdp_kwargs["shard_placement_fn"] = lambda param, _d=shard_dim_for_para: Shard(_d)
             extra_parallel_fsdp_kwargs[para] = para_fsdp_kwargs
+            # Record the FSDP shard dim on the spec_info so the checkpointer can
+            # build correct DTensor placements (EP dim vs FSDP dim) on save/load.
+            for spec_info in getattr(model, "_fqn2spec_info", {}).values():
+                if spec_info.para_name == para:
+                    spec_info.fsdp_shard_dim = shard_dim_for_para
         else:
             extra_parallel_fsdp_kwargs[para] = None
 
@@ -331,8 +341,17 @@ def parallelize_model_fsdp2(
             layer_mod._fsdp_modules.append(layer_mod)
         logger.info_rank0(f"{layer_fqn=}, {layer_mod._fsdp_modules=}")
 
-    # shard root model
-    fully_shard(model, **fsdp_kwargs)
+    # Shard root WITHOUT explicit `reshard_after_forward` so FSDP2's
+    # auto-no-reshard for the root kicks in (`_fsdp_state.py:_lazy_init`).
+    # This keeps the root's params (lm_head + embeddings + final norm)
+    # unsharded between forward and backward, which is what fused-linear
+    # kernels (chunk_logprobs / chunk_topk_distill) need — they save the
+    # lm_head weight via `save_for_backward` and would otherwise hit
+    # `setStorage … storage of size 0` when the saved reference points
+    # to a freed buffer. Decoder layers reshard normally (their calls
+    # above pass `reshard_after_forward` explicitly).
+    root_fsdp_kwargs = {k: v for k, v in fsdp_kwargs.items() if k != "reshard_after_forward"}
+    fully_shard(model, **root_fsdp_kwargs)
 
     # configure manual prefetching when needed
     need_manual_prefetch = (
@@ -375,6 +394,7 @@ def parallelize_model_fsdp2(
             else:
                 logger.info_rank0("also init peft model lora weights...")
 
+        fqn_to_index_mapping = kwargs.get("fqn_to_index_mapping")
         if kwargs.get("broadcast_model_weights_from_rank0"):
             logger.info_rank0("Loading model weights from disk on rank0 then broadcasting to other ranks...")
             rank0_load_and_broadcast_weights(
@@ -386,6 +406,7 @@ def parallelize_model_fsdp2(
                 max_load_broadcast_size=kwargs.get("max_load_broadcast_size", 20.0),
                 is_peft_model=is_peft_model,
                 adapter_path=adapter_path,
+                fqn_to_index_mapping=fqn_to_index_mapping,
             )
         else:
             logger.info_rank0("Every rank would read weights from disk and expect this to be slow!")
@@ -397,6 +418,7 @@ def parallelize_model_fsdp2(
                 dtensor_factory=_dt_local_split,
                 is_peft_model=is_peft_model,
                 adapter_path=adapter_path,
+                fqn_to_index_mapping=fqn_to_index_mapping,
             )
 
     # Register grad norm clipping method for FSDP2
